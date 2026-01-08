@@ -160,19 +160,14 @@ let ttsProviderName;
 
 async function onNarrateOneMessage() {
     audioElement.src = '/sounds/silence.mp3';
-    const context = getContext();
     const id = $(this).closest('.mes').attr('mesid');
-    const message = structuredClone(context.chat[id]);
 
-    if (!message) {
+    if (id === undefined) {
         return;
     }
 
-    message.messageId = id;
-
-    resetTtsPlayback();
-    processAndQueueTtsMessage(message);
-    moduleWorker();
+    // Default narrate: use cached audio if available, otherwise generate.
+    await replayTtsForMessage(id);
 }
 
 async function onReplayOneMessage() {
@@ -182,6 +177,8 @@ async function onReplayOneMessage() {
         return;
     }
 
+    // Force regeneration by clearing any cached segments first.
+    invalidateReplayCacheForMessage(id);
     await replayTtsForMessage(id);
 }
 
