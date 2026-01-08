@@ -346,6 +346,15 @@ function clearTtsReplayCache(messageId) {
     }
 }
 
+function updateReplayButtonVisibility(messageId) {
+    const key = toMessageCacheKey(messageId);
+    if (key === null) return;
+    const button = $(`.mes[mesid="${key}"] .mes_replay_tts`);
+    if (!button.length) return;
+    const hasCache = getCachedAudioJobs(key).length > 0;
+    button.toggleClass('displayNone', !hasCache);
+}
+
 function evictOldestReplayEntry() {
     while (ttsReplayCache.size > TTS_REPLAY_CACHE_LIMIT) {
         const oldestKey = ttsReplayCache.keys().next().value;
@@ -380,6 +389,7 @@ function storeCachedAudio(jobContext, audioBlob, char) {
     ttsReplayCache.delete(messageKey);
     ttsReplayCache.set(messageKey, cacheEntry);
     evictOldestReplayEntry();
+    updateReplayButtonVisibility(messageKey);
 }
 
 function getCachedAudioJobs(messageId) {
@@ -394,6 +404,7 @@ function invalidateReplayCacheForMessage(messageId) {
     const key = toMessageCacheKey(messageId);
     if (key === null) return;
     clearTtsReplayCache(key);
+    updateReplayButtonVisibility(key);
 }
 
 function regenerateMessageTts(messageId) {
@@ -437,6 +448,7 @@ async function replayTtsForMessage(messageId) {
     resetTtsPlayback();
     processAndQueueTtsMessage(message);
     moduleWorker();
+    updateReplayButtonVisibility(messageId);
 }
 
 /**
