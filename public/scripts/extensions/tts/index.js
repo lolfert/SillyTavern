@@ -346,6 +346,62 @@ function clearTtsReplayCache(messageId) {
     }
 }
 
+function refreshCachedAudioElement(messageId) {
+    const key = toMessageCacheKey(messageId);
+    if (key === null) return;
+
+    const messageEl = $(`.mes[mesid="${key}"]`);
+    if (!messageEl.length) return;
+
+    const container = messageEl.find('.mes_cached_tts');
+    const jobs = getCachedAudioJobs(key);
+
+    // No cache: remove element and revoke any object URL.
+    if (!jobs.length) {
+        const existingUrl = container.data('objectUrl');
+        if (existingUrl) {
+            URL.revokeObjectURL(existingUrl);
+        }
+        container.remove();
+        return;
+    }
+
+    const job = jobs[0];
+    let src;
+    let objectUrl;
+
+    if (job.audioBlob instanceof Blob) {
+        objectUrl = URL.createObjectURL(job.audioBlob);
+        src = objectUrl;
+    } else if (typeof job.audioBlob === 'string') {
+        src = job.audioBlob;
+    } else {
+        return;
+    }
+
+    let audioWrapper = container;
+    if (!audioWrapper.length) {
+        audioWrapper = $('<div class="mes_cached_tts"></div>').css('width', '100%');
+        const audio = $('<audio controls preload="none" class="mes_cached_tts_audio"></audio>').css('width', '100%');
+        audioWrapper.append(audio);
+        messageEl.find('.mes_block').append(audioWrapper);
+    }
+
+    const audioEl = audioWrapper.find('audio');
+    const previousUrl = audioWrapper.data('objectUrl');
+    if (previousUrl && previousUrl !== objectUrl) {
+        URL.revokeObjectURL(previousUrl);
+    }
+
+    audioEl.attr('src', src);
+    audioEl.attr('title', 'Cached TTS audio');
+    if (objectUrl) {
+        audioWrapper.data('objectUrl', objectUrl);
+    } else {
+        audioWrapper.removeData('objectUrl');
+    }
+}
+
 function updateReplayButtonVisibility(messageId) {
     const key = toMessageCacheKey(messageId);
     if (key === null) return;
@@ -362,6 +418,8 @@ function evictOldestReplayEntry() {
             break;
         }
         ttsReplayCache.delete(oldestKey);
+        refreshCachedAudioElement(oldestKey);
+        updateReplayButtonVisibility(oldestKey);
     }
 }
 
@@ -390,6 +448,7 @@ function storeCachedAudio(jobContext, audioBlob, char) {
     ttsReplayCache.set(messageKey, cacheEntry);
     evictOldestReplayEntry();
     updateReplayButtonVisibility(messageKey);
+    refreshCachedAudioElement(messageKey);
 }
 
 function getCachedAudioJobs(messageId) {
@@ -405,6 +464,7 @@ function invalidateReplayCacheForMessage(messageId) {
     if (key === null) return;
     clearTtsReplayCache(key);
     updateReplayButtonVisibility(key);
+    refreshCachedAudioElement(key);
 }
 
 function regenerateMessageTts(messageId) {
@@ -433,6 +493,7 @@ async function replayTtsForMessage(messageId) {
         audioJobQueue.push(...cachedJobs.map(job => ({ ...job, fromCache: true })));
         processAudioJobQueue();
         updateUiAudioPlayState();
+        refreshCachedAudioElement(messageId);
         return;
     }
 
@@ -449,6 +510,7 @@ async function replayTtsForMessage(messageId) {
     processAndQueueTtsMessage(message);
     moduleWorker();
     updateReplayButtonVisibility(messageId);
+    refreshCachedAudioElement(messageId);
 }
 
 /**
