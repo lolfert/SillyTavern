@@ -336,7 +336,9 @@ function toMessageCacheKey(messageId) {
 
 function clearTtsReplayCache(messageId) {
     if (messageId === undefined) {
+        const keys = [...ttsReplayCache.keys()];
         ttsReplayCache.clear();
+        keys.forEach(refreshCachedAudioElement);
         return;
     }
 
@@ -355,9 +357,10 @@ function refreshCachedAudioElement(messageId) {
 
     const container = messageEl.find('.mes_cached_tts');
     const jobs = getCachedAudioJobs(key);
+    const showPlayer = !!extension_settings.tts?.show_cached_audio_player;
 
-    // No cache: remove element and revoke any object URL.
-    if (!jobs.length) {
+    // No cache or player disabled: remove element and revoke any object URL.
+    if (!jobs.length || !showPlayer) {
         const existingUrl = container.data('objectUrl');
         if (existingUrl) {
             URL.revokeObjectURL(existingUrl);
@@ -399,6 +402,12 @@ function refreshCachedAudioElement(messageId) {
         audioWrapper.data('objectUrl', objectUrl);
     } else {
         audioWrapper.removeData('objectUrl');
+    }
+}
+
+function refreshAllCachedAudioElements() {
+    for (const key of ttsReplayCache.keys()) {
+        refreshCachedAudioElement(key);
     }
 }
 
@@ -1100,6 +1109,7 @@ function loadSettings() {
     $('#tts_pass_asterisks').prop('checked', extension_settings.tts.pass_asterisks);
     $('#tts_skip_codeblocks').prop('checked', extension_settings.tts.skip_codeblocks);
     $('#tts_skip_tags').prop('checked', extension_settings.tts.skip_tags);
+    $('#tts_show_cached_audio_player').prop('checked', extension_settings.tts.show_cached_audio_player);
     $('#tts_multi_voice_enabled').prop('checked', extension_settings.tts.multi_voice_enabled);
     $('#tts_apply_regex').prop('checked', extension_settings.tts.apply_regex);
     $('#tts_regex_pattern').val(extension_settings.tts.regex_pattern);
@@ -1120,6 +1130,7 @@ const defaultSettings = {
     narrate_user: false,
     playback_rate: 1,
     multi_voice_enabled: false,
+    show_cached_audio_player: false,
     apply_regex: false,
     regex_pattern: '',
 };
@@ -1207,6 +1218,12 @@ function onSkipCodeblocksClick() {
 function onSkipTagsClick() {
     extension_settings.tts.skip_tags = !!$('#tts_skip_tags').prop('checked');
     saveSettingsDebounced();
+}
+
+function onCachedAudioPlayerToggle() {
+    extension_settings.tts.show_cached_audio_player = !!$('#tts_show_cached_audio_player').prop('checked');
+    saveSettingsDebounced();
+    refreshAllCachedAudioElements();
 }
 
 function onPassAsterisksClick() {
@@ -1769,6 +1786,7 @@ jQuery(async function () {
         $('#tts_narrate_translated_only').on('click', onNarrateTranslatedOnlyClick);
         $('#tts_skip_codeblocks').on('click', onSkipCodeblocksClick);
         $('#tts_skip_tags').on('click', onSkipTagsClick);
+        $('#tts_show_cached_audio_player').on('click', onCachedAudioPlayerToggle);
         $('#tts_pass_asterisks').on('click', onPassAsterisksClick);
         $('#tts_auto_generation').on('click', onAutoGenerationClick);
         $('#tts_periodic_auto_generation').on('click', onPeriodicAutoGenerationClick);
