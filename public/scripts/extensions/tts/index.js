@@ -51,6 +51,13 @@ let currentInitVoiceMapPromise = null;
 
 const DEFAULT_VOICE_MARKER = '[Default Voice]';
 const DISABLED_VOICE_MARKER = 'disabled';
+// Limit in-memory cached messages to prevent unbounded growth.
+const TTS_REPLAY_CACHE_LIMIT = 50;
+
+// Cache of previously generated audio keyed by message id (segments inside).
+const ttsReplayCache = new Map();
+// Simple counter to create stable, sortable segment keys for chunks.
+let ttsReplaySequence = 0;
 
 export function getPreviewString(lang) {
     const previewStrings = {
@@ -155,15 +162,27 @@ async function onNarrateOneMessage() {
     audioElement.src = '/sounds/silence.mp3';
     const context = getContext();
     const id = $(this).closest('.mes').attr('mesid');
-    const message = context.chat[id];
+    const message = structuredClone(context.chat[id]);
 
     if (!message) {
         return;
     }
 
+    message.messageId = id;
+
     resetTtsPlayback();
     processAndQueueTtsMessage(message);
     moduleWorker();
+}
+
+async function onReplayOneMessage() {
+    const id = $(this).closest('.mes').attr('mesid');
+
+    if (id === undefined) {
+        return;
+    }
+
+    await replayTtsForMessage(id);
 }
 
 async function onNarrateText(args, text) {
@@ -247,8 +266,10 @@ function isTtsProcessing() {
  * @returns {void}
  */
 function processAndQueueTtsMessage(message) {
+    const messageId = message?.messageId ?? message?.mesId ?? message?.id;
+
     if (!extension_settings.tts.narrate_by_paragraphs) {
-        ttsJobQueue.push(message);
+        ttsJobQueue.push({ ...message, messageId });
         return;
     }
 
@@ -264,6 +285,7 @@ function processAndQueueTtsMessage(message) {
         ttsJobQueue.push(
             Object.assign({}, message, {
                 mes: line,
+                messageId,
             }),
         );
     }
@@ -296,7 +318,7 @@ audioElement.autoplay = true;
 
 /**
  * @type AudioJob[] Audio job queue
- * @typedef {{audioBlob: Blob | string, char: string}} AudioJob Audio job object
+ * @typedef {{audioBlob: Blob | string, char: string, messageId?: string, segmentKey?: string, voiceId?: string, segmentType?: string, fromCache?: boolean}} AudioJob Audio job object
  */
 let audioJobQueue = [];
 /**
@@ -305,6 +327,120 @@ let audioJobQueue = [];
 let currentAudioJob;
 let audioPaused = false;
 let audioQueueProcessorReady = true;
+
+function toMessageCacheKey(messageId) {
+    if (messageId === null || messageId === undefined) return null;
+    if (typeof messageId === 'object') {
+        messageId = messageId?.messageId ?? messageId?.mesId ?? messageId?.id ?? messageId?.message_id;
+        if (messageId === undefined || messageId === null) return null;
+    }
+    return String(messageId);
+}
+
+function clearTtsReplayCache(messageId) {
+    if (messageId === undefined) {
+        ttsReplayCache.clear();
+        return;
+    }
+
+    const cacheKey = toMessageCacheKey(messageId);
+    if (cacheKey !== null) {
+        ttsReplayCache.delete(cacheKey);
+    }
+}
+
+function evictOldestReplayEntry() {
+    while (ttsReplayCache.size > TTS_REPLAY_CACHE_LIMIT) {
+        const oldestKey = ttsReplayCache.keys().next().value;
+        if (oldestKey === undefined) {
+            break;
+        }
+        ttsReplayCache.delete(oldestKey);
+    }
+}
+
+function storeCachedAudio(jobContext, audioBlob, char) {
+    const messageKey = toMessageCacheKey(jobContext?.messageId);
+    if (messageKey === null) return;
+
+    const segmentKey = jobContext?.segmentKey ?? `full:${ttsReplaySequence++}`;
+    // Maintain one entry per segment key while preserving order for replay.
+    const cacheEntry = ttsReplayCache.get(messageKey) ?? { jobs: [] };
+    const cacheJob = {
+        audioBlob,
+        char,
+        voiceId: jobContext?.voiceId,
+        messageId: messageKey,
+        segmentKey,
+        segmentType: jobContext?.segmentType,
+        fromCache: true,
+    };
+
+    const filtered = cacheEntry.jobs.filter(job => job.segmentKey !== segmentKey);
+    cacheEntry.jobs = [...filtered, cacheJob];
+    cacheEntry.jobs.sort((a, b) => (a.segmentKey || '').localeCompare(b.segmentKey || '', undefined, { numeric: true }));
+
+    ttsReplayCache.delete(messageKey);
+    ttsReplayCache.set(messageKey, cacheEntry);
+    evictOldestReplayEntry();
+}
+
+function getCachedAudioJobs(messageId) {
+    const messageKey = toMessageCacheKey(messageId);
+    if (messageKey === null) return [];
+    const entry = ttsReplayCache.get(messageKey);
+    if (!entry?.jobs?.length) return [];
+    return [...entry.jobs];
+}
+
+function invalidateReplayCacheForMessage(messageId) {
+    const key = toMessageCacheKey(messageId);
+    if (key === null) return;
+    clearTtsReplayCache(key);
+}
+
+function regenerateMessageTts(messageId) {
+    const context = getContext();
+    const message = structuredClone(context.chat?.[messageId]);
+
+    if (!message) {
+        console.warn(`No message found for messageId ${messageId}, cannot regenerate TTS.`);
+        return;
+    }
+
+    // Requeue fresh generation when cached URL playback fails.
+    message.messageId = messageId;
+    resetTtsPlayback();
+    processAndQueueTtsMessage(message);
+    moduleWorker();
+}
+
+async function replayTtsForMessage(messageId) {
+    const cachedJobs = getCachedAudioJobs(messageId);
+    audioElement.src = '/sounds/silence.mp3';
+
+    if (cachedJobs.length) {
+        // Reuse cached audio without contacting providers.
+        resetTtsPlayback();
+        audioJobQueue.push(...cachedJobs.map(job => ({ ...job, fromCache: true })));
+        processAudioJobQueue();
+        updateUiAudioPlayState();
+        return;
+    }
+
+    const context = getContext();
+    const message = structuredClone(context.chat?.[messageId]);
+
+    if (!message) {
+        toastr.info('Message not found for TTS replay.');
+        return;
+    }
+
+    message.messageId = messageId;
+    resetTtsPlayback();
+    processAndQueueTtsMessage(message);
+    moduleWorker();
+}
 
 /**
  * Play audio data from audio job object.
@@ -317,26 +453,46 @@ async function playAudioData(audioJob) {
     if (currentAudioJob == null) {
         console.log('Cancelled TTS playback because currentAudioJob was null');
     }
-    if (audioBlob instanceof Blob) {
-        const srcUrl = await getBase64Async(audioBlob);
+    audioElement.onerror = null;
+    let objectUrl = null;
 
+    if (audioBlob instanceof Blob) {
         // VRM lip sync
         if (extension_settings.vrm?.enabled && typeof window['vrmLipSync'] === 'function') {
             await window['vrmLipSync'](audioBlob, char);
         }
 
-        audioElement.src = srcUrl;
+        // Use revocable object URLs to avoid large data URLs on repeated playback.
+        objectUrl = URL.createObjectURL(audioBlob);
+        audioElement.src = objectUrl;
     } else if (typeof audioBlob === 'string') {
         audioElement.src = audioBlob;
     } else {
         throw `TTS received invalid audio data type ${typeof audioBlob}`;
     }
-    audioElement.addEventListener('ended', completeCurrentAudioJob);
+
+    const cleanupObjectUrl = () => {
+        if (objectUrl) {
+            URL.revokeObjectURL(objectUrl);
+            objectUrl = null;
+        }
+    };
+
+    audioElement.addEventListener('error', (event) => {
+        cleanupObjectUrl();
+        onAudioPlaybackError(event);
+    }, { once: true });
+
+    audioElement.addEventListener('ended', () => {
+        cleanupObjectUrl();
+        completeCurrentAudioJob();
+    }, { once: true });
+
     audioElement.addEventListener('canplay', () => {
         console.debug('Starting TTS playback');
         audioElement.playbackRate = extension_settings.tts.playback_rate;
         audioElement.play();
-    });
+    }, { once: true });
 }
 
 window['tts_preview'] = function (id) {
@@ -398,7 +554,10 @@ function onAudioControlClicked() {
         resetTtsPlayback();
     } else {
         // Default play behavior if not processing or playing is to play the last message.
-        processAndQueueTtsMessage(context.chat[context.chat.length - 1]);
+        const lastIndex = context.chat.length - 1;
+        const lastMessage = structuredClone(context.chat[lastIndex]);
+        lastMessage.messageId = lastIndex;
+        processAndQueueTtsMessage(lastMessage);
     }
     updateUiAudioPlayState();
 }
@@ -426,20 +585,38 @@ function completeCurrentAudioJob() {
     wrapper.update();
 }
 
+function onAudioPlaybackError(event) {
+    const failedJob = currentAudioJob;
+    console.warn('TTS playback error', event?.error ?? event);
+    audioQueueProcessorReady = true;
+    currentAudioJob = null;
+
+    // If cached string URL failed (likely expired), regenerate once; keep blobs from triggering provider calls.
+    if (failedJob?.fromCache && typeof failedJob?.audioBlob === 'string' && failedJob?.messageId !== undefined) {
+        invalidateReplayCacheForMessage(failedJob.messageId);
+        regenerateMessageTts(failedJob.messageId);
+    }
+
+    wrapper.update();
+}
+
 /**
  * Accepts an HTTP response containing audio/mpeg data, and puts the data as a Blob() on the queue for playback
  * @param {Response} response
  */
-async function addAudioJob(response, char) {
+async function addAudioJob(response, char, jobContext = {}) {
+    let audioData;
     if (typeof response === 'string') {
-        audioJobQueue.push({ audioBlob: response, char: char });
+        audioData = response;
     } else {
-        const audioData = await response.blob();
+        audioData = await response.blob();
         if (!audioData.type.startsWith('audio/')) {
             throw `TTS received HTTP response with invalid data format. Expecting audio/*, got ${audioData.type}`;
         }
-        audioJobQueue.push({ audioBlob: audioData, char: char });
     }
+
+    audioJobQueue.push({ audioBlob: audioData, char: char, ...jobContext });
+    storeCachedAudio(jobContext, audioData, char);
     console.debug('Pushed audio job to queue.');
 }
 
@@ -471,13 +648,13 @@ function completeTtsJob() {
     currentTtsJob = null;
 }
 
-async function tts(text, voiceId, char, voiceMapKey = null) {
-    async function processResponse(response) {
+async function tts(text, voiceId, char, voiceMapKey = null, jobContext = {}) {
+    async function processResponse(response, context = jobContext) {
         // RVC injection
         if (typeof window['rvcVoiceConversion'] === 'function' && extension_settings.rvc.enabled)
             response = await window['rvcVoiceConversion'](response, char, text);
 
-        await addAudioJob(response, char);
+        await addAudioJob(response, char, context);
     }
 
     // voiceMapKey can also include segment qualifiers, e.g. '{char} ("Quotes")'
@@ -485,11 +662,16 @@ async function tts(text, voiceId, char, voiceMapKey = null) {
 
     // If async generator, process every chunk as it comes in
     if (typeof response[Symbol.asyncIterator] === 'function') {
+        let chunkIndex = 0;
         for await (const chunk of response) {
-            await processResponse(chunk);
+            const chunkContext = {
+                ...jobContext,
+                segmentKey: `${jobContext.segmentKey ?? 'full:0'}#${chunkIndex++}`,
+            };
+            await processResponse(chunk, chunkContext);
         }
     } else {
-        await processResponse(response);
+        await processResponse(response, jobContext);
     }
 
     completeTtsJob();
@@ -572,6 +754,8 @@ async function processTtsQueue() {
         const char = currentTtsJob.name;
         const segmentText = currentTtsJob.segmentText;
         const segmentType = currentTtsJob.segmentType;
+        const messageId = currentTtsJob.messageId;
+        const segmentIndex = currentTtsJob.segmentIndex ?? 0;
 
         console.log(`TTS (${segmentType}): ${segmentText}`);
 
@@ -608,7 +792,14 @@ async function processTtsQueue() {
             }
 
             // Pass the full voiceMapKey (e.g., "User ("Quotes")") as well with character name
-            await tts(segmentText, voiceId, char, voiceMapKey);
+            const segmentKey = `${segmentType || 'other'}:${segmentIndex}`;
+
+            await tts(segmentText, voiceId, char, voiceMapKey, {
+                messageId,
+                segmentKey,
+                voiceId,
+                segmentType,
+            });
 
         } catch (error) {
             toastr.error(error.toString());
@@ -696,6 +887,8 @@ async function processTtsQueue() {
                 name: char,
                 segmentType: segments[i].type,
                 segmentText: segments[i].text,
+                segmentIndex: i,
+                messageId: currentTtsJob.messageId,
                 is_user: currentTtsJob.is_user,
                 mes: currentTtsJob.mes,
                 extra: currentTtsJob.extra,
@@ -803,7 +996,7 @@ async function playFullConversation() {
         return toastr.info('No messages to narrate.');
     }
 
-    ttsJobQueue = chat;
+    ttsJobQueue = chat.map((message, index) => ({ ...message, messageId: index }));
 }
 
 window['playFullConversation'] = playFullConversation;
@@ -1022,6 +1215,8 @@ function onTtsProviderChange() {
     const ttsProviderSelection = $('#tts_provider').val();
     extension_settings.tts.currentProvider = ttsProviderSelection;
     $('#playback_rate_block').toggle(extension_settings.tts.currentProvider !== 'System');
+    // Provider change means previously cached voices may be wrong; clear replay cache.
+    clearTtsReplayCache();
     loadTtsProvider(ttsProviderSelection);
 }
 
@@ -1041,6 +1236,7 @@ export function saveTtsProviderSettings() {
 async function onChatChanged() {
     await onGenerationEnded();
     resetTtsPlayback();
+    clearTtsReplayCache();
     const voiceMapInit = initVoiceMap();
     await Promise.race([voiceMapInit, delay(debounce_timeout.relaxed)]);
     lastMessage = null;
@@ -1088,6 +1284,9 @@ async function onMessageEvent(messageId, lastCharIndex) {
     if (hashNew === lastMessageHash) {
         return;
     }
+
+    message.messageId = messageId;
+    invalidateReplayCacheForMessage(messageId);
 
     // if we only want to process part of the message
     if (lastCharIndex) {
@@ -1139,7 +1338,7 @@ async function onMessageEvent(messageId, lastCharIndex) {
     }
 }
 
-async function onMessageDeleted() {
+async function onMessageDeleted(messageId) {
     const context = getContext();
 
     // update internal references to new last message
@@ -1155,6 +1354,12 @@ async function onMessageDeleted() {
 
     // stop any tts playback since message might not exist anymore
     resetTtsPlayback();
+
+    if (messageId !== undefined) {
+        invalidateReplayCacheForMessage(messageId);
+    } else {
+        clearTtsReplayCache();
+    }
 }
 
 async function onGenerationStarted(generationType, _args, isDryRun) {
@@ -1332,6 +1537,8 @@ function updateVoiceMap() {
         extension_settings.tts[ttsProviderName].voiceMap = {};
     }
     Object.assign(extension_settings.tts[ttsProviderName].voiceMap, voiceMap);
+    // Changing voice map should invalidate cached audio tied to old voices.
+    clearTtsReplayCache();
     saveSettingsDebounced();
 }
 
@@ -1514,15 +1721,22 @@ jQuery(async function () {
         }
         $('#tts_provider').on('change', onTtsProviderChange);
         $(document).on('click', '.mes_narrate', onNarrateOneMessage);
+        $(document).on('click', '.mes_replay_tts', onReplayOneMessage);
     }
     await addExtensionControls(); // No init dependencies
     loadSettings(); // Depends on Extension Controls and loadTtsProvider
     loadTtsProvider(extension_settings.tts.currentProvider); // No dependencies
     addAudioControl(); // Depends on Extension Controls
     setInterval(wrapper.update.bind(wrapper), UPDATE_INTERVAL); // Init depends on all the things
-    eventSource.on(event_types.MESSAGE_SWIPED, resetTtsPlayback);
+    eventSource.on(event_types.MESSAGE_SWIPED, (messageId) => {
+        resetTtsPlayback();
+        invalidateReplayCacheForMessage(messageId);
+    });
     eventSource.on(event_types.CHAT_CHANGED, onChatChanged);
     eventSource.on(event_types.MESSAGE_DELETED, onMessageDeleted);
+    eventSource.on(event_types.MESSAGE_EDITED, invalidateReplayCacheForMessage);
+    eventSource.on(event_types.MESSAGE_UPDATED, invalidateReplayCacheForMessage);
+    eventSource.on(event_types.MESSAGE_SWIPE_DELETED, invalidateReplayCacheForMessage);
     eventSource.on(event_types.GROUP_UPDATED, onChatChanged);
     eventSource.on(event_types.GENERATION_STARTED, onGenerationStarted);
     eventSource.on(event_types.GENERATION_ENDED, onGenerationEnded);
